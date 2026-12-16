@@ -388,7 +388,8 @@ def decode_ws_early_data(
     解析 Xray/sing-box/Hiddify 常用的 WebSocket early data。
 
     这些客户端会把 VLESS 首包做 base64url 后塞进 Sec-WebSocket-Protocol。
-    为避免误把普通 subprotocol 当成数据，这里只接受解码后 UUID 匹配的 token。
+    支持首包被 early data 长度限制截断；完整首包的 UUID 由 VLESS 解析器校验。
+    部分首包需要与配置 UUID 的前缀匹配，以免误把普通 subprotocol 当成数据。
     """
 
     for token in split_header_tokens(protocol_header):
@@ -401,7 +402,9 @@ def decode_ws_early_data(
             )
         except (UnicodeEncodeError, binascii.Error):
             continue
-        if len(decoded) >= 18 and decoded[1:17] == expected_uuid.bytes:
+        if not decoded or decoded[0] != 0:
+            continue
+        if len(decoded) >= 18 or decoded[1:17] == expected_uuid.bytes[:len(decoded[1:17])]:
             return decoded, token
     return b"", None
 
@@ -1520,18 +1523,25 @@ async def handle_vless_ws(
         await send_method_not_allowed(writer, ("GET",))
         return
     if request.version != "HTTP/1.1":
-        await reject_bad_websocket_request(writer)
+        logging.warning("websocket rejected from %s: upstream must use HTTP/1.1", request.peer)
+        await reject_bad_websocket_request(writer, "WebSocket requires HTTP/1.1")
         return
     if not header_has_token(request.headers, "upgrade", "websocket"):
+        logging.warning(
+            "websocket upgrade missing from %s path=%s forwarded_proto=%s; "
+            "use wss://host:443 with a WebSocket-capable reverse proxy",
+            request.peer, request.path, request.headers.get("x-forwarded-proto", ""),
+        )
         await send_http_response(
             writer,
             426,
-            b"Upgrade Required",
+            b"WebSocket Upgrade required; use a VLESS WebSocket client, not a normal HTTP GET.",
             {"Upgrade": "websocket"},
         )
         return
     if not header_has_token(request.headers, "connection", "upgrade"):
-        await reject_bad_websocket_request(writer)
+        logging.warning("websocket rejected from %s: missing Connection: Upgrade", request.peer)
+        await reject_bad_websocket_request(writer, "Missing Connection: Upgrade")
         return
     if request.headers.get("sec-websocket-version") != "13":
         await reject_bad_websocket_request(
@@ -1557,17 +1567,21 @@ async def handle_vless_ws(
     )
 
     await send_websocket_handshake(request, writer, selected_protocol)
+    logging.info(
+        "websocket handshake accepted from %s path=%s early_data=%s",
+        request.peer, request.path, len(early_data),
+    )
 
     ws = WebSocketConnection(reader, writer, config.max_ws_message_size)
     remote_writer: Optional[asyncio.StreamWriter] = None
     peer = request.peer
 
     try:
-        vless_request, first_packet_buffer = await read_first_vless_packet(
-            ws,
-            early_data,
-            config.user_uuid,
-            config.max_ws_message_size,
+        vless_request, first_packet_buffer = await asyncio.wait_for(
+            read_first_vless_packet(
+                ws, early_data, config.user_uuid, config.max_ws_message_size,
+            ),
+            timeout=config.http_timeout,
         )
 
         logging.info(
@@ -1613,13 +1627,23 @@ async def handle_vless_ws(
         await asyncio.gather(*done, return_exceptions=True)
         await asyncio.gather(*pending, return_exceptions=True)
 
+    except asyncio.TimeoutError:
+        logging.warning(
+            "VLESS request timeout from %s after %ss: WebSocket upgraded but "
+            "no complete VLESS header received; check client transport and early data",
+            peer, config.http_timeout,
+        )
+        await ws.close(1008, "VLESS request timeout")
     except VlessError as exc:
         logging.warning("vless error from %s: %s", peer, exc)
         await ws.close(1008, "vless error")
     except WebSocketMessageTooLarge as exc:
         logging.warning("websocket too large from %s: %s", peer, exc)
         await ws.close(1009, "message too large")
-    except (asyncio.IncompleteReadError, ConnectionError, WebSocketError) as exc:
+    except WebSocketError as exc:
+        logging.warning("websocket protocol error from %s: %s", peer, exc)
+        await ws.close(1002, "websocket protocol error")
+    except (asyncio.IncompleteReadError, ConnectionError) as exc:
         logging.debug("websocket closed from %s: %s", peer, exc)
     except Exception as exc:
         logging.exception("unexpected error from %s: %s", peer, exc)
@@ -1648,11 +1672,13 @@ async def handle_client(
         )
 
         logging.info(
-            "request from %s method=%s path=%s upgrade=%s ua=%s",
+            "request from %s method=%s path=%s upgrade=%s connection=%s forwarded_proto=%s ua=%s",
             peer,
             request.method,
             request.path,
             request.headers.get("upgrade", ""),
+            request.headers.get("connection", ""),
+            request.headers.get("x-forwarded-proto", ""),
             request.headers.get("user-agent", ""),
         )
 
@@ -1677,6 +1703,11 @@ async def handle_client(
             return
 
         if normalize_path(request.path) != normalize_path(config.path):
+            if header_has_token(request.headers, "upgrade", "websocket"):
+                logging.warning(
+                    "websocket path mismatch from %s: requested=%s configured=%s",
+                    peer, request.path, config.path,
+                )
             await send_http_response(writer, 404, b"Not Found")
             return
 
@@ -1748,6 +1779,12 @@ async def run_server(config: ServerConfig) -> None:
         config.port,
     )
     logging.info("tls: %s", "enabled" if config.ssl_context else "disabled")
+    if not config.ssl_context:
+        logging.info(
+            "HTTPS platform: client uses TLS + public port 443; "
+            "proxy forwards HTTP/1.1 + WebSocket Upgrade to container port %s",
+            config.port,
+        )
     logging.info("====================================")
 
     async with server:

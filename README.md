@@ -9,6 +9,7 @@
 | `Dockerfile` | 构建运行镜像 |
 | `docker-entrypoint.sh` | 把环境变量转换为 `vs.py` 参数 |
 | `healthcheck.py` | 容器健康检查，支持 HTTP 和直接 TLS |
+| `check_vless.py` | 分层检查公网 HTTPS、WebSocket 和 VLESS 实际转发 |
 | `docker-compose.yml` | 本地或服务器上的 Compose 部署 |
 | `.github/workflows/docker.yml` | 推送到 GitHub 后自动构建并发布 GHCR 镜像 |
 | `.env.example` | `docker run --env-file` 的环境变量示例（Compose 不使用） |
@@ -181,6 +182,70 @@ TCP；代理可用不代表直连可用。容器镜像已启用 Happy Eyeballs�
 - DNS 能解析，但 `nc` 显示超时或 `SYN-SENT`：平台的出站 TCP 被阻断。
 - `www.google.com` 失败而 `example.com` 正常：服务器网络到 Google 不可达或被限制，不代表 VLESS 整体不可用。
 - 所有目标都超时：Cloady 实例没有公网出站权限，或需要配置 NAT/防火墙放行。VLESS 必须能主动连接客户端请求的网站，否则只能换到允许任意出站 TCP 的实例或 VPS。
+
+### `/time` 的 HTTPS 正常，但 VLESS 不通
+
+按本项目默认配置，TLS 在平台入口终止，链路是：
+
+```text
+客户端 -- HTTPS / WSS，443，TLS --> 平台入口 -- HTTP / WS，10086 --> vs.py
+```
+
+因此 `/time` 使用 HTTPS 成功，并不要求 `vs.py` 自己监听 443 或配置证书。
+`/time` 只执行普通 HTTP GET；VLESS 使用 `/vless`，还需要 WebSocket Upgrade、
+UUID 校验和容器到目标网站的出站 TCP。两者共用 HTTPS 入口，但检查的环节不同。
+直接在浏览器打开 `/vless` 返回 `426 Upgrade Required` 是预期行为。
+
+客户端连接平台域名时应使用以下配置：
+
+| 项目 | 值 |
+| --- | --- |
+| 地址 / SNI / WebSocket Host | 平台分配域名，不含 `https://` 和路径 |
+| 公网端口 | `443` |
+| TLS | 开启；使用正常证书校验 |
+| 协议 / 传输 | VLESS / WebSocket |
+| WebSocket 路径 | `/vless`，与 `VLESS_PATH` 一致 |
+| UUID | 与部署的 `VLESS_UUID` 一致 |
+| encryption / flow | `none` / 留空 |
+
+容器继续使用 `VLESS_PORT=10086`，平台上游使用 HTTP。仅因外网使用 HTTPS 而给容器
+开启 TLS，可能造成平台代理用 HTTP 连接 HTTPS 上游，反而出现 502。
+
+在能访问部署域名的电脑上运行以下命令（Windows 可用 `python` 替代 `python3`）：
+
+```bash
+python3 check_vless.py --url https://你的平台域名 --uuid 你的部署UUID
+```
+
+脚本不依赖第三方 Python 包，也可在更新后的容器里运行 `/app/check_vless.py`。
+默认通过隧道向 `example.com:80` 发送一个 HTTP GET，收到目标 HTTP 响应后才算转发成功。
+可用 `--target-host`、`--target-port` 更换为一个提供明文 HTTP 的目标，用 `--family 4`
+或 `--family 6` 检查客户端到平台的 IPv4/IPv6 连接。省略 `--uuid` 只检查 HTTPS 和 WebSocket。
+
+| 输出 / 日志 | 含义及下一步 |
+| --- | --- |
+| `FAIL [HTTP/TLS /time]` | 当前测试环境到域名的网络、443 或证书有问题；尚未进入 VLESS |
+| `/time` PASS，`WebSocket Upgrade` FAIL | 按返回状态检查路径、平台 WebSocket 转发或访问控制；400/426 也需查看应用拒绝原因 |
+| `WebSocket bidirectional ping/pong` PASS | WebSocket 握手及双向帧传输正常 |
+| `invalid uuid` | 首包 UUID 与服务器配置不同 |
+| `VLESS request timeout` | Upgrade 后未收到完整 VLESS 首包；检查客户端传输和 early data |
+| `connect target failed/timeout` | 已解析 VLESS；容器连接目标失败，检查出站网络 |
+| `PASS VLESS -> ... HTTP/...` | 本次实际 TCP 转发成功；再检查客户端参数、DNS、UDP/Mux 设置及具体目标 |
+
+`vs.py` 已修复不足 18 字节的 early data 被丢弃的问题，并为首包增加超时。
+这类错误可能表现为 WebSocket 已连上，但一直等不到 VLESS 响应。日志会分别记录
+`websocket handshake accepted`、`client ... command=...` 和 `connected target`，
+用于确认请求停在哪一步。
+
+本地回归测试：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+测试覆盖普通转发、分段 early data、错误 UUID、首包超时、诊断脚本，以及
+“HTTPS 入口终止 TLS 后转发到 HTTP 容器”的完整链路。TLS 测试需要本机有 OpenSSL，
+缺少时会跳过该项，运行镜像和诊断脚本不依赖 OpenSSL 命令。
 
 ## 直接使用镜像
 
